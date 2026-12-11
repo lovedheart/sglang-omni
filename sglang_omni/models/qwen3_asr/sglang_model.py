@@ -490,7 +490,23 @@ class Qwen3ASRForConditionalGeneration(nn.Module):
         # below can free them.
         del params_dict
 
+        # note (e3m4): an e3m4 checkpoint's code bytes are readable only through
+        # the e3m4 decoders, so they take the decoder linears over here; the
+        # gate is the checkpoint's own weight_dtype, not the device. Imported
+        # lazily because the decoders pull in Triton.
+        from sglang_omni.models.qwen3_asr.e3m4_w8a16 import (
+            e3m4_asr_requested,
+            install_e3m4_linears,
+        )
+
+        if e3m4_asr_requested(self.config):
+            install_e3m4_linears(self.language_model, self.config)
+        else:
+            pass
+
         # note (emre570): the FP8 kernels import CuTe DSL, so they load only on NVIDIA SM120. ROCm gfx1200 also reports major 12.
+        # The converted decoder linears no longer hold bf16 weights, so on an
+        # e3m4 checkpoint this only reaches the bf16 lm_head.
         if current_platform.is_cuda() and torch.cuda.get_device_capability()[0] == 12:
             from sglang_omni.models.qwen3_asr.fp8_linear import install_fp8_linears
 

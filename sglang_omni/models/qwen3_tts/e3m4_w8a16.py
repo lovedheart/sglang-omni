@@ -4,20 +4,10 @@
 :func:`sglang_omni.models.qwen3_tts.sglang_model.Qwen3TTSTalker.e3m4_dequantized_weights`
 expands e3m4 codes into compute-dtype weights while loading, which is accurate
 but keeps two bytes per weight resident. This module keeps the one-byte codes
-plus their block scales resident instead, and decodes where the weight is
-consumed:
-
-* one activation row (M=1, the single-stream decode band) goes to
-  :func:`sglang_omni.kernels.e3m4_w8a16.fused_gemv`, which decodes in registers
-  and keeps bf16 activations;
-* two to 64 rows (the batched decode bands) go to
-  :func:`sglang_omni.kernels.e3m4_w8a16.block_gemm`, which reads the codes on
-  tensor cores and therefore quantizes the *activations* to e4m3 per
-  (row, 128-column) group -- set ``SGLANG_OMNI_TTS_E3M4_BLOCK_GEMM=0`` to keep
-  bf16 activations and pay the expansion instead;
-* every other shape expands the weight into the shared scratch and runs the
-  ordinary bf16 GEMM, so the arithmetic is identical to the load-time expansion
-  and only the resident footprint differs.
+plus their block scales resident instead: it decides which of the talker's
+parameters may hold codes and swaps their ``quant_method`` for the shared
+:class:`sglang_omni.e3m4_linear.E3M4W8A16LinearMethod`, which is what decodes
+them in the forward.
 
 Set ``SGLANG_OMNI_TTS_E3M4_W8A16=1`` to opt in; the expansion path stays the
 default. The sglang ``ServerArgs`` the stage engine is built from is a pinned
@@ -32,18 +22,16 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import torch
-import torch.nn.functional as F
 
-from sglang_omni.kernels.e3m4_w8a16 import (
-    block_gemm,
-    block_gemm_probe,
-    dequantize_e3m4_codes_inplace,
-    ensure_dequant_scratch,
-    fused_gemv,
-    gemv_probe,
-    use_block_gemm,
-    use_fused_gemv,
+from sglang_omni.e3m4_linear import (
+    E3M4_SCALE_ATTR,
+    E3M4W8A16LinearMethod,
+    assert_scales_written,
+    planned_scratch,
+    resident_mib,
+    rows_in_blocks,
 )
+from sglang_omni.kernels.e3m4_w8a16 import block_gemm_probe, gemv_probe
 from sglang_omni.quantization import (
     block_quant_sizes,
     declares_e3m4_weights,
@@ -58,14 +46,9 @@ else:
 
 logger = logging.getLogger(__name__)
 
-# Buffer holding one fp32 multiplier per weight block, registered on each
-# converted module rather than under the checkpoint's own parameter name.
-E3M4_SCALE_ATTR = "e3m4_weight_scale"
 # Only the talker transformer body is converted. The code predictor keeps the
 # load-time expansion, which is what its fused decode reads the weight as.
 CONVERTED_PREFIX = "model.layers."
-# Merge order of the checkpoint tensors inside a merged parameter: q, k, v for
-# qkv_proj, gate then up for gate_up_proj.
 STACKED_PARAMS: tuple[tuple[str, str, str | int], ...] = (
     (".qkv_proj", ".q_proj", "q"),
     (".qkv_proj", ".k_proj", "k"),
@@ -73,84 +56,6 @@ STACKED_PARAMS: tuple[tuple[str, str, str | int], ...] = (
     ("gate_up_proj", "gate_proj", 0),
     ("gate_up_proj", "up_proj", 1),
 )
-
-
-class E3M4W8A16LinearMethod:
-    """The ``QuantMethod`` surface of a module whose weight is e3m4 codes.
-
-    Installed on a module sglang already built with a compute-dtype parameter.
-    The parameter keeps its identity and only its storage is replaced, so the
-    ``weight_loader`` closure bound to it and the entries of
-    ``cached_params_dict`` stay valid.
-    """
-
-    def __init__(self, compute_dtype: torch.dtype) -> None:
-        self.compute_dtype = compute_dtype
-
-    def create_weights(self, *args: object, **kwargs: object) -> None:
-        """Unsupported: this path converts parameters that already exist."""
-        raise RuntimeError(
-            "e3m4 weight-only serving converts parameters after the module was "
-            "built; it does not create weights"
-        )
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        """Size the shared scratch so no CUDA graph capture can force it to grow."""
-        rows, columns = layer.weight.shape
-        ensure_dequant_scratch((rows, columns), self.compute_dtype, layer.weight.device)
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        activations: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """``activations @ dequantized(weight).T + bias``."""
-        weight_codes = layer.weight
-        weight_scale = getattr(layer, E3M4_SCALE_ATTR)
-        rows, columns = weight_codes.shape
-        output_shape = [*activations.shape[:-1], rows]
-        activations_2d = activations.reshape(-1, columns)
-        # note (e3m4): the fused GEMV reads one bf16 activation row and wants
-        # 16-byte aligned operands; everything else expands into the scratch.
-        if bias is None and use_fused_gemv(activations_2d.shape[0], rows, columns):
-            aligned = (
-                activations_2d.dtype == self.compute_dtype
-                and activations_2d.data_ptr() % 16 == 0
-                and weight_codes.data_ptr() % 16 == 0
-            )
-            if aligned:
-                expanded = fused_gemv(
-                    activations_2d[0], weight_codes, weight_scale
-                ).view(output_shape)
-                return expanded
-            else:
-                pass
-        else:
-            pass
-        # note (e3m4): the batched decode band goes to the block-FP8 GEMM, which
-        # reads the codes directly at the cost of e4m3 activations; only the
-        # shapes it cannot take pay the scratch expansion below.
-        if (
-            bias is None
-            and activations_2d.dtype == self.compute_dtype
-            and use_block_gemm(activations_2d.shape[0], rows, columns)
-        ):
-            try:
-                return block_gemm(activations_2d, weight_codes, weight_scale).view(
-                    output_shape
-                )
-            except Exception:  # noqa: BLE001
-                # The kernel layer already logged and latched the failure, so
-                # this is the one clean fallback rather than a second warning.
-                pass
-        else:
-            pass
-        expanded = ensure_dequant_scratch(
-            (rows, columns), self.compute_dtype, weight_codes.device
-        )
-        dequantize_e3m4_codes_inplace(weight_codes, weight_scale, expanded)
-        return F.linear(activations_2d, expanded, bias).view(output_shape)
 
 
 @dataclass
@@ -361,16 +266,6 @@ def convert_module(
     return [name for name, _shard_id in sources]
 
 
-def rows_in_blocks(rows: int, block_row_count: int) -> int:
-    if rows % block_row_count:
-        raise RuntimeError(
-            f"a {rows}-row shard does not divide into blocks of {block_row_count}"
-        )
-    else:
-        pass
-    return rows // block_row_count
-
-
 def collect_e3m4_stream(
     talker: "Qwen3TTSTalker",
     weights: Iterable[tuple[str, torch.Tensor]],
@@ -448,50 +343,4 @@ def e3m4_weight_only_weights(
         planned_scratch(talker),
         gemv_probe(),
         block_gemm_probe(),
-    )
-
-
-def assert_scales_written(talker: "Qwen3TTSTalker") -> None:
-    """Fail where a converted module never received one of its block scales."""
-    missing = [
-        name
-        for name, module in talker.named_modules()
-        if isinstance(getattr(module, "quant_method", None), E3M4W8A16LinearMethod)
-        and bool(torch.isnan(getattr(module, E3M4_SCALE_ATTR)).any())
-    ]
-    if missing:
-        raise RuntimeError(
-            f"no e3m4 scales landed in {missing}, so those parameters hold only "
-            "part of their weights"
-        )
-    else:
-        pass
-
-
-def resident_code_bytes(talker: "Qwen3TTSTalker") -> int:
-    """Bytes held by the resident e3m4 codes and their scales."""
-    total = 0
-    for _name, module in talker.named_modules():
-        if not isinstance(getattr(module, "quant_method", None), E3M4W8A16LinearMethod):
-            continue
-        else:
-            pass
-        total += module.weight.numel()
-        total += getattr(module, E3M4_SCALE_ATTR).numel() * 4
-    return total
-
-
-def resident_mib(talker: "Qwen3TTSTalker") -> int:
-    return resident_code_bytes(talker) // 2**20
-
-
-def planned_scratch(talker: "Qwen3TTSTalker") -> int:
-    """Elements the shared scratch must hold: the widest converted weight."""
-    return max(
-        (
-            module.weight.numel()
-            for _name, module in talker.named_modules()
-            if isinstance(getattr(module, "quant_method", None), E3M4W8A16LinearMethod)
-        ),
-        default=0,
     )

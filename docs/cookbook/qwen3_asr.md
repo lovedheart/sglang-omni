@@ -54,6 +54,32 @@ This profile uses BF16, allows up to 16 running requests, and sets `mem_fraction
 
 Apple Silicon and Ascend NPU launch different configurations; see [Platform Configuration](#platform-configuration).
 
+## e3m4 FP8 checkpoints
+
+A Qwen3-ASR checkpoint that stores its decoder in block-FP8 `e3m4` (for example
+`Qwen3-ASR-0.6B-FP8-E3M4-LLM`, whose `quantization_config` says
+`weight_dtype: e3m4` with `weight_block_size: [128, 128]`) needs no extra flag.
+sglang loads its code bytes and per-block scales into the parameters, but it
+decodes every `float8` container as `e4m3`, and PyTorch has no `e3m4` dtype, so
+without intervention an `e3m4` checkpoint transcribes gibberish. This stage
+instead swaps each decoder linear onto the e3m4 readers: the fused GEMV for one
+activation row, the 128x128 block-FP8 GEMM for the two-to-64-row band, and a
+dequantization into a shared scratch buffer for wider prefills. The codes stay
+resident at 1 byte per weight plus one FP32 scale per 128x128 block, and the
+checkpoint's own scales are applied unmodified, so nothing is requantized.
+
+Only the decoder linears (`qkv_proj`, `o_proj`, `gate_up_proj`, `down_proj`) are
+converted; the audio encoder, `embed_tokens` and `lm_head` keep their BF16
+weights. The kernel band is SM120-only, and any shape it cannot take falls back
+to the scratch expansion, which is bit-exact. Measured on one RTX 5060 with
+`Qwen3-ASR-0.6B-FP8-E3M4-LLM`, 32 SeedTTS clips (125 s of audio) served one at
+a time against the fork server that ships the e3m4 kernels: corpus WER 1.13 %
+with 31 of 32 transcripts identical to the fork (the other differs in
+punctuation only) against the fork's own 1.42 %, serial RTF 0.0152 warm and
+0.0241 cold against the fork's 0.0274 and 0.0257, so speed is within warm-up
+noise while quality is equal or better, and 3.51 GiB resident after CUDA graph
+capture at `mem_fraction_static 0.25`.
+
 ## Choose a Transcription Method
 
 | Goal | Method | Audio input |
