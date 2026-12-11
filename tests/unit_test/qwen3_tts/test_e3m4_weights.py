@@ -37,13 +37,17 @@ def make_quantized_weight(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return codes, block scales, and the exact weights those codes encode."""
     generator = torch.Generator().manual_seed(seed)
-    code_bytes = torch.randint(
-        0,
-        256,
-        (row_count, column_count),
-        generator=generator,
-        dtype=torch.int32,
-    ).to(torch.uint8)
+    # 0x7f and 0xff are the e3m4 NaN patterns: the tensor-core decoder yields
+    # NaN for them while the software decoder yields a large finite value, so a
+    # fixture drawing all 256 bytes disagrees by construction, not by error.
+    # Draw the sign separately so every code stays finite.
+    magnitude = torch.randint(
+        0, 0x7F, (row_count, column_count), generator=generator, dtype=torch.int32
+    )
+    sign = torch.randint(
+        0, 2, (row_count, column_count), generator=generator, dtype=torch.int32
+    )
+    code_bytes = (magnitude | (sign << 7)).to(torch.uint8)
     codes = code_bytes.view(torch.float8_e4m3fn)
     block_row_count = (row_count + block_size - 1) // block_size
     block_column_count = (column_count + block_size - 1) // block_size
@@ -466,14 +470,111 @@ def test_weight_only_apply_matches_the_expanded_linear(token_count):
     actual = method.apply(linear, activations)
 
     assert actual.shape == expected_output.shape
+    # The fused GEMV (one row) and the block GEMM (the batched decode band)
+    # both accumulate in fp32 and round once, so they differ from a cuBLAS GEMM
+    # on the same values by summation order; the block GEMM additionally
+    # quantizes activations to e4m3 per (row, 128 columns).
+    relative_error = ((actual - expected_output).norm() / expected_output.norm()).item()
     if token_count == 1:
-        # The fused GEMV accumulates in fp32 and rounds once, so it differs
-        # from a cuBLAS GEMM on the same values by summation order only.
-        relative_error = (
-            (actual - expected_output).norm() / expected_output.norm()
-        ).item()
         assert relative_error < 5e-3
     else:
-        # Wider batches expand into the scratch, which is bit-identical to the
-        # load-time expansion, so the GEMM inputs match exactly.
-        assert torch.equal(actual, expected_output)
+        assert relative_error < 5e-2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_disabling_the_block_gemm_restores_bit_exact_batches(monkeypatch):
+    """The escape hatch has to reproduce the load-time expansion exactly."""
+    from sglang_omni.kernels import e3m4_w8a16
+    from sglang_omni.models.qwen3_tts.e3m4_w8a16 import (
+        E3M4_SCALE_ATTR,
+        E3M4W8A16LinearMethod,
+    )
+
+    monkeypatch.setenv(e3m4_w8a16.E3M4_BLOCK_GEMM_ENV, "0")
+    codes, scales, expected = make_quantized_weight(256, 512, 128, seed=71)
+    linear = make_fake_linear(256, 512)
+    linear.weight.data = codes.cuda()
+    linear.register_buffer(E3M4_SCALE_ATTR, scales.cuda(), persistent=False)
+    activations = torch.randn(3, 512, dtype=torch.bfloat16, device="cuda")
+    expected_output = torch.nn.functional.linear(activations, expected.cuda())
+
+    actual = E3M4W8A16LinearMethod(torch.bfloat16).apply(linear, activations)
+
+    assert torch.equal(actual, expected_output)
+
+
+def test_use_block_gemm_gates_the_batched_decode_band(monkeypatch):
+    from sglang_omni.kernels import e3m4_w8a16
+
+    monkeypatch.delenv(e3m4_w8a16.E3M4_BLOCK_GEMM_ENV, raising=False)
+    monkeypatch.setattr(e3m4_w8a16, "is_sm120", lambda: True)
+    monkeypatch.setattr(e3m4_w8a16, "_block_gemm_failure", None)
+    assert e3m4_w8a16.use_block_gemm(2, 1024, 1024)
+    assert e3m4_w8a16.use_block_gemm(64, 3072, 6144)
+    # One row keeps bf16 activations through the fused GEMV; M > 64 and the
+    # shapes the cubin cannot tile fall back to the scratch expansion.
+    assert not e3m4_w8a16.use_block_gemm(1, 1024, 1024)
+    assert not e3m4_w8a16.use_block_gemm(65, 1024, 1024)
+    assert not e3m4_w8a16.use_block_gemm(4, 100, 1024)
+    assert not e3m4_w8a16.use_block_gemm(4, 1024, 100)
+    monkeypatch.setenv(e3m4_w8a16.E3M4_BLOCK_GEMM_ENV, "0")
+    assert not e3m4_w8a16.use_block_gemm(4, 1024, 1024)
+
+
+def test_activation_quantization_matches_a_torch_reference():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    from sglang_omni.kernels.e3m4_w8a16 import quantize_activations_e4m3
+
+    torch.manual_seed(7)
+    rows, columns = 5, 512
+    activations = (
+        torch.randn(rows, columns, device="cuda")
+        * torch.logspace(-4, 4, columns, device="cuda")
+    ).to(torch.bfloat16)
+
+    codes, scales = quantize_activations_e4m3(activations)
+
+    group_count = columns // 128
+    blocks = activations.float().view(rows, group_count, 128)
+    reference_scale = (blocks.abs().amax(dim=-1, keepdim=True) / 448.0).clamp_min(1e-12)
+    reference_codes = (blocks / reference_scale).to(torch.float8_e4m3fn)
+    assert codes.shape == (8, columns) and scales.shape == (8, group_count)
+    assert torch.equal(scales[:rows], reference_scale.squeeze(-1))
+    # Rounding agrees everywhere but on rare subnormal ties; one code step is
+    # 1/16 of a group's dynamic range, so bound the value error instead.
+    mine = codes[:rows].float().view(rows, group_count, 128) * reference_scale
+    theirs = reference_codes.float().view(rows, group_count, 128) * reference_scale
+    assert ((mine - theirs).norm() / theirs.norm()).item() < 1e-6
+    # Padded rows are exact zeros in both outputs.
+    assert (codes[rows:].view(torch.uint8) == 0).all()
+    assert (scales[rows:] == 0).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_the_block_gemm_matches_a_reference_on_quantized_operands():
+    from sglang_omni.kernels.e3m4_w8a16 import (
+        block_gemm,
+        quantize_activations_e4m3,
+        use_block_gemm,
+    )
+
+    codes, scales, expanded = make_quantized_weight(256, 512, 128, seed=61)
+    if not use_block_gemm(4, 256, 512):
+        pytest.skip("the block GEMM does not cover this device")
+    codes, scales, expanded = codes.cuda(), scales.cuda(), expanded.cuda()
+    activations = torch.randn(3, 512, dtype=torch.bfloat16, device="cuda")
+
+    actual = block_gemm(activations, codes, scales)
+
+    # Exact value of the operands the kernel is handed: e4m3 activations with
+    # their group scales, times the e3m4 codes with their block scales.
+    quantized, activation_scale = quantize_activations_e4m3(activations)
+    rows, columns = activations.shape
+    activation_values = (
+        quantized[:rows].float().view(rows, columns // 128, 128)
+        * activation_scale[:rows, :, None]
+    ).view(rows, columns)
+    reference = activation_values.double() @ expanded.double().t()
+    relative_error = ((actual.double() - reference).norm() / reference.norm()).item()
+    assert relative_error < 5e-3

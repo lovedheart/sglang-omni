@@ -8,7 +8,13 @@ plus their block scales resident instead, and decodes where the weight is
 consumed:
 
 * one activation row (M=1, the single-stream decode band) goes to
-  :func:`sglang_omni.kernels.e3m4_w8a16.fused_gemv`, which decodes in registers;
+  :func:`sglang_omni.kernels.e3m4_w8a16.fused_gemv`, which decodes in registers
+  and keeps bf16 activations;
+* two to 64 rows (the batched decode bands) go to
+  :func:`sglang_omni.kernels.e3m4_w8a16.block_gemm`, which reads the codes on
+  tensor cores and therefore quantizes the *activations* to e4m3 per
+  (row, 128-column) group -- set ``SGLANG_OMNI_TTS_E3M4_BLOCK_GEMM=0`` to keep
+  bf16 activations and pay the expansion instead;
 * every other shape expands the weight into the shared scratch and runs the
   ordinary bf16 GEMM, so the arithmetic is identical to the load-time expansion
   and only the resident footprint differs.
@@ -29,10 +35,13 @@ import torch
 import torch.nn.functional as F
 
 from sglang_omni.kernels.e3m4_w8a16 import (
+    block_gemm,
+    block_gemm_probe,
     dequantize_e3m4_codes_inplace,
     ensure_dequant_scratch,
     fused_gemv,
     gemv_probe,
+    use_block_gemm,
     use_fused_gemv,
 )
 from sglang_omni.quantization import (
@@ -116,6 +125,24 @@ class E3M4W8A16LinearMethod:
                 ).view(output_shape)
                 return expanded
             else:
+                pass
+        else:
+            pass
+        # note (e3m4): the batched decode band goes to the block-FP8 GEMM, which
+        # reads the codes directly at the cost of e4m3 activations; only the
+        # shapes it cannot take pay the scratch expansion below.
+        if (
+            bias is None
+            and activations_2d.dtype == self.compute_dtype
+            and use_block_gemm(activations_2d.shape[0], rows, columns)
+        ):
+            try:
+                return block_gemm(activations_2d, weight_codes, weight_scale).view(
+                    output_shape
+                )
+            except Exception:  # noqa: BLE001
+                # The kernel layer already logged and latched the failure, so
+                # this is the one clean fallback rather than a second warning.
                 pass
         else:
             pass
@@ -412,7 +439,7 @@ def e3m4_weight_only_weights(
     logger.info(
         "e3m4 weight-only serving on %s: %s of %s block-FP8 weights resident as "
         "codes (%s MiB plus scales), %s expanded at load, dequant scratch %s "
-        "elements, fused GEMV %s",
+        "elements, fused GEMV %s, block GEMM %s",
         talker.__class__.__name__,
         len(converted),
         code_count,
@@ -420,6 +447,7 @@ def e3m4_weight_only_weights(
         len(expanded),
         planned_scratch(talker),
         gemv_probe(),
+        block_gemm_probe(),
     )
 
 
