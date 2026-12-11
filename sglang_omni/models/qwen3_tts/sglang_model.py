@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Iterable,
+    Iterator,
     Literal,
     Optional,
     Tuple,
@@ -69,6 +70,12 @@ from sglang_omni.models.qwen3_tts.speaker_encoder_cuda_graph import (
 )
 from sglang_omni.platforms import current_platform
 from sglang_omni.platforms.device_graph import ReplayableGraph
+from sglang_omni.quantization import (
+    block_quant_sizes,
+    declares_e3m4_weights,
+    dequantize_e3m4_weight,
+    resolve_quant_config,
+)
 from sglang_omni.sampling.sampler_compile import (
     SamplerCompileForms,
     compile_sampler_functions,
@@ -2503,6 +2510,74 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, nn.Module):
             )
         )
 
+    def e3m4_dequantized_weights(
+        self,
+        weights: Iterable[Tuple[str, torch.Tensor]],
+    ) -> Iterator[Tuple[str, torch.Tensor]]:
+        """Expand e3m4 code/scale pairs into weights the parameters can hold.
+
+        The talker builds unquantized parameters, so an e3m4 checkpoint's code
+        bytes would otherwise be copied in as their raw code values.
+        """
+        quant_dict = resolve_quant_config(self.root_config)
+        if not declares_e3m4_weights(quant_dict):
+            yield from weights
+            return
+        else:
+            pass
+        block_row_count, block_column_count = block_quant_sizes(quant_dict)
+        codes_by_name: dict[str, torch.Tensor] = {}
+        scales_by_name: dict[str, torch.Tensor] = {}
+        for name, loaded_weight in weights:
+            if loaded_weight.dtype == torch.float8_e4m3fn:
+                codes_by_name[name] = loaded_weight
+            elif name.endswith("_scale_inv"):
+                scales_by_name[name] = loaded_weight
+            else:
+                yield name, loaded_weight
+
+        if not codes_by_name:
+            raise RuntimeError(
+                "the checkpoint declares e3m4 weight codes but the weight stream "
+                "carries no float8 tensors, so the codes were cast before they "
+                "reached the model"
+            )
+        else:
+            pass
+
+        compute_dtype = next(self.parameters()).dtype
+        expanded_count = len(codes_by_name)
+        for name in sorted(codes_by_name):
+            scale_name = name.removesuffix(".weight") + ".weight_scale_inv"
+            weight_scale = scales_by_name.pop(scale_name, None)
+            if weight_scale is None:
+                raise RuntimeError(
+                    f"{name} holds e3m4 codes but {scale_name} is absent"
+                )
+            else:
+                pass
+            # Drop each code tensor as it is consumed: the full checkpoint's
+            # codes plus their expanded weights must not peak together.
+            weight_codes = codes_by_name.pop(name)
+            yield name, dequantize_e3m4_weight(
+                weight_codes,
+                weight_scale,
+                block_row_count,
+                block_column_count,
+                compute_dtype,
+            )
+        if scales_by_name:
+            raise RuntimeError(
+                f"no e3m4 codes match the scales {sorted(scales_by_name)}"
+            )
+        else:
+            pass
+        logger.info(
+            "Expanded %s e3m4 block-FP8 weights for %s",
+            expanded_count,
+            self.__class__.__name__,
+        )
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
         params_dict = self.cached_params_dict
         stacked_params = [
@@ -2512,7 +2587,7 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, nn.Module):
             ("gate_up_proj", "gate_proj", 0),
             ("gate_up_proj", "up_proj", 1),
         ]
-        for name, loaded_weight in weights:
+        for name, loaded_weight in self.e3m4_dequantized_weights(weights):
             if name.startswith("talker."):
                 target = name[len("talker.") :]
             elif name.startswith("speaker_encoder."):

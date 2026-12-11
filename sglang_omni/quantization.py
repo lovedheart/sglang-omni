@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """SGLang-Omni quantization glue for SGLang-owned quantization.
 
-SGLang owns quantization end-to-end: it parses `quantization_config`,
-constructs quantized layers, and executes post-load hooks. This module only
-provides the Qwen3-Omni-specific compatibility SGLang cannot infer by itself:
-stage-local AutoRound config normalization and FP8 scale preprocessing for
-custom weight loaders.
+SGLang owns quantization end-to-end: it parses quantization_config, constructs
+quantized layers, and executes post-load hooks. This module only provides the
+compatibility SGLang cannot infer by itself: Qwen3-Omni's stage-local AutoRound
+config normalization and FP8 scale preprocessing for custom weight loaders, and
+the e3m4 code decode that Qwen3-TTS needs because SGLang reads every float8
+container as e4m3.
 """
 
 from __future__ import annotations
@@ -34,6 +35,11 @@ _STAGE_PREFIX_BY_ARCH: dict[str, str] = {
     "Qwen3OmniTalker": "talker.",
 }
 
+# The step between the two e3m4 subnormals: 2 ** -(1 + 3 - 2) with a 4-bit
+# mantissa, i.e. the value code 0000.mmmm decodes to mantissa * this step.
+E3M4_SUBNORMAL_STEP = 0.015625
+E3M4_EXPONENT_BIAS_TO_F32 = 124
+
 __all__ = [
     "resolve_quant_config",
     "quant_method_name",
@@ -42,6 +48,11 @@ __all__ = [
     "get_weight_preprocessor",
     "needs_quant_config_normalization",
     "normalize_quant_config",
+    "weight_code_format",
+    "declares_e3m4_weights",
+    "block_quant_sizes",
+    "decode_e3m4_codes",
+    "dequantize_e3m4_weight",
 ]
 
 
@@ -132,6 +143,102 @@ def is_fp8_block_quant(quant_dict: dict[str, object] | None) -> bool:
     else:
         pass
     return quant_dict.get("weight_block_size") is not None
+
+
+def weight_code_format(quant_dict: dict[str, object] | None) -> str:
+    """Return the weight code format a checkpoint declares; e4m3 by default."""
+    if not quant_dict:
+        return "e4m3"
+    else:
+        pass
+    declared = quant_dict.get("weight_dtype")
+    if declared is None:
+        return "e4m3"
+    else:
+        pass
+    return str(declared).lower()
+
+
+def declares_e3m4_weights(quant_dict: dict[str, object] | None) -> bool:
+    """True when the fp8 container holds e3m4 codes, which e4m3 kernels misread."""
+    return weight_code_format(quant_dict) == "e3m4"
+
+
+def block_quant_sizes(quant_dict: dict[str, object] | None) -> tuple[int, int]:
+    """Return the checkpoint's (rows, columns) block size of its FP8 weights."""
+    block_size = None if not quant_dict else quant_dict.get("weight_block_size")
+    if not (isinstance(block_size, (list, tuple)) and len(block_size) == 2):
+        raise ValueError(
+            f"block-FP8 weights need a two-entry weight_block_size, got {block_size!r}"
+        )
+    else:
+        pass
+    return int(block_size[0]), int(block_size[1])
+
+
+def decode_e3m4_codes(weight_codes: "torch.Tensor") -> "torch.Tensor":
+    """Expand e3m4 code bytes (s eee mmmm, exponent bias 3) to float32 values."""
+    import torch
+
+    unsigned_codes = weight_codes.view(torch.uint8).to(torch.int32)
+    exponent_field = (unsigned_codes >> 4) & 7
+    mantissa_field = unsigned_codes & 15
+    normal_values = (
+        ((exponent_field + E3M4_EXPONENT_BIAS_TO_F32) << 23) | (mantissa_field << 19)
+    ).view(torch.float32)
+    magnitudes = torch.where(
+        exponent_field == 0,
+        mantissa_field.to(torch.float32) * E3M4_SUBNORMAL_STEP,
+        normal_values,
+    )
+    return torch.where((unsigned_codes & 0x80) != 0, -magnitudes, magnitudes)
+
+
+def dequantize_e3m4_weight(
+    weight_codes: "torch.Tensor",
+    weight_dequant_scale: "torch.Tensor",
+    block_row_count: int,
+    block_column_count: int,
+    compute_dtype: "torch.dtype",
+) -> "torch.Tensor":
+    """Expand one e3m4 block-FP8 weight into compute_dtype.
+
+    weight_dequant_scale is the checkpoint field named weight_scale_inv, which
+    holds the per-block multipliers of this format, not their reciprocals.
+    """
+    import torch
+
+    row_count, column_count = weight_codes.shape
+    expected_scale_shape = (
+        row_count // block_row_count,
+        column_count // block_column_count,
+    )
+    if (row_count, column_count) != (
+        expected_scale_shape[0] * block_row_count,
+        expected_scale_shape[1] * block_column_count,
+    ):
+        raise ValueError(
+            f"e3m4 weight of {row_count}x{column_count} is not a whole number of "
+            f"{block_row_count}x{block_column_count} blocks"
+        )
+    else:
+        pass
+    if tuple(weight_dequant_scale.shape) != expected_scale_shape:
+        raise ValueError(
+            f"e3m4 scale shape {tuple(weight_dequant_scale.shape)} does not match "
+            f"the {expected_scale_shape} block grid of a "
+            f"{row_count}x{column_count} weight"
+        )
+    else:
+        pass
+
+    scale_per_row_column = weight_dequant_scale.to(torch.float32)
+    scale_per_element = (
+        scale_per_row_column.repeat_interleave(block_row_count, dim=0)
+        .repeat_interleave(block_column_count, dim=1)
+        .contiguous()
+    )
+    return (decode_e3m4_codes(weight_codes) * scale_per_element).to(compute_dtype)
 
 
 def convert_fp8_weight_scale_inv(
