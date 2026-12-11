@@ -199,3 +199,281 @@ def test_scales_without_their_codes_are_refused():
 
     with pytest.raises(RuntimeError, match="carries no float8"):
         list(talker.e3m4_dequantized_weights(iter(stream)))
+
+
+# --- weight-only (W8A16) serving: the code bytes stay resident --------------
+
+
+class StandInUnquantizedMethod:
+    """Stands in for sglang's ``UnquantizedLinearMethod``.
+
+    A real sglang linear cannot be built until a parallel context is published,
+    which needs a scheduler process. The conversion selects on a module owning a
+    compute-dtype parameter whose method is the unquantized one, so these tests
+    patch that class identity and still exercise the selection, the merge order
+    and the refusal paths.
+    """
+
+
+class FakeParallel:
+    """The part of sglang's parallel namespace that the conversion reads."""
+
+    def __init__(self, tp_size: int) -> None:
+        self.tp_size = tp_size
+
+
+def patch_selection_surfaces(monkeypatch, tp_size: int = 1) -> None:
+    monkeypatch.setattr("sglang.srt.layers.linear.LinearBase", torch.nn.Module)
+    monkeypatch.setattr(
+        "sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod",
+        StandInUnquantizedMethod,
+    )
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_parallel", lambda: FakeParallel(tp_size)
+    )
+
+
+def make_fake_linear(row_count: int, column_count: int) -> torch.nn.Module:
+    linear = torch.nn.Module()
+    linear.register_parameter(
+        "weight",
+        torch.nn.Parameter(
+            torch.zeros(row_count, column_count, dtype=torch.bfloat16),
+            requires_grad=False,
+        ),
+    )
+    linear.quant_method = StandInUnquantizedMethod()
+    linear.bias = None
+    return linear
+
+
+def make_weight_only_talker() -> Qwen3TTSTalker:
+    """A talker-shaped fake: one transformer layer, plus the code predictor."""
+    talker = make_talker(E3M4_QUANT_CONFIG)
+    talker.codec_table_params_mapping = {}
+    talker.model = torch.nn.Module()
+    talker.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+    layer = talker.model.layers[0]
+    layer.self_attn = torch.nn.Module()
+    layer.self_attn.qkv_proj = make_fake_linear(6, 4)
+    layer.mlp = torch.nn.Module()
+    layer.mlp.gate_up_proj = make_fake_linear(4, 4)
+    talker.code_predictor = torch.nn.Module()
+    talker.code_predictor.model = torch.nn.Module()
+    talker.code_predictor.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+    talker.code_predictor.model.layers[0].mlp = torch.nn.Module()
+    talker.code_predictor.model.layers[0].mlp.gate_proj = make_fake_linear(2, 2)
+    talker.cached_params_dict = {
+        "model.layers.0.self_attn.qkv_proj.weight": layer.self_attn.qkv_proj.weight,
+        "model.layers.0.mlp.gate_up_proj.weight": layer.mlp.gate_up_proj.weight,
+        "code_predictor.model.layers.0.mlp.gate_proj.weight": (
+            talker.code_predictor.model.layers[0].mlp.gate_proj.weight
+        ),
+    }
+    return talker
+
+
+def make_talker_weight_stream() -> list[tuple[str, torch.Tensor]]:
+    """One layer's qkv, mlp and predictor weights as codes plus block scales."""
+    stream: list[tuple[str, torch.Tensor]] = []
+    for name, rows in (
+        ("self_attn.q_proj", 2),
+        ("self_attn.k_proj", 2),
+        ("self_attn.v_proj", 2),
+        ("mlp.gate_proj", 2),
+        ("mlp.up_proj", 2),
+    ):
+        codes, scales, _expected = make_quantized_weight(rows, 4, 2, seed=len(name))
+        stream.append((f"talker.model.layers.0.{name}.weight", codes))
+        stream.append((f"talker.model.layers.0.{name}.weight_scale_inv", scales))
+    codes, scales, _expected = make_quantized_weight(2, 2, 2, seed=13)
+    stream.append(("talker.code_predictor.model.layers.0.mlp.gate_proj.weight", codes))
+    stream.append(
+        ("talker.code_predictor.model.layers.0.mlp.gate_proj.weight_scale_inv", scales)
+    )
+    return stream
+
+
+def test_weight_only_stream_keeps_the_codes_and_orders_their_scales(monkeypatch):
+    from sglang_omni.models.qwen3_tts.e3m4_w8a16 import (
+        E3M4_SCALE_ATTR,
+        e3m4_weight_only_weights,
+    )
+
+    patch_selection_surfaces(monkeypatch)
+    talker = make_weight_only_talker()
+    stream = make_talker_weight_stream()
+    by_name = dict(stream)
+
+    loaded = dict(e3m4_weight_only_weights(talker, iter(stream)))
+
+    qkv = talker.model.layers[0].self_attn.qkv_proj
+    gate_up = talker.model.layers[0].mlp.gate_up_proj
+    predictor = talker.code_predictor.model.layers[0].mlp.gate_proj
+    # The talker body arrives as the code bytes the checkpoint stored.
+    assert (
+        loaded["talker.model.layers.0.self_attn.q_proj.weight"]
+        is by_name["talker.model.layers.0.self_attn.q_proj.weight"]
+    )
+    assert qkv.weight.dtype == torch.float8_e4m3fn
+    assert qkv.weight.shape == (6, 4)
+    # Every scale row of a converted parameter must have been filled.
+    assert getattr(qkv, E3M4_SCALE_ATTR).shape == (3, 2)
+    assert getattr(gate_up, E3M4_SCALE_ATTR).shape == (2, 2)
+    assert not bool(torch.isnan(getattr(qkv, E3M4_SCALE_ATTR)).any())
+    assert not bool(torch.isnan(getattr(gate_up, E3M4_SCALE_ATTR)).any())
+    # The predictor is outside the converted prefix, so it is expanded.
+    expanded_predictor = loaded[
+        "talker.code_predictor.model.layers.0.mlp.gate_proj.weight"
+    ]
+    assert expanded_predictor.dtype == torch.bfloat16
+    assert predictor.weight.dtype == torch.bfloat16
+
+
+def test_weight_only_scale_rows_follow_their_source_tensors(monkeypatch):
+    from sglang_omni.models.qwen3_tts.e3m4_w8a16 import (
+        E3M4_SCALE_ATTR,
+        e3m4_weight_only_weights,
+    )
+
+    patch_selection_surfaces(monkeypatch)
+    talker = make_weight_only_talker()
+    stream = make_talker_weight_stream()
+    scales = {
+        name.removesuffix(".weight_scale_inv"): tensor
+        for name, tensor in stream
+        if name.endswith("_scale_inv")
+    }
+
+    list(e3m4_weight_only_weights(talker, iter(stream)))
+
+    qkv_scale = getattr(talker.model.layers[0].self_attn.qkv_proj, E3M4_SCALE_ATTR)
+    gate_up_scale = getattr(talker.model.layers[0].mlp.gate_up_proj, E3M4_SCALE_ATTR)
+    assert torch.equal(
+        qkv_scale[0], scales["talker.model.layers.0.self_attn.q_proj"][0]
+    )
+    assert torch.equal(
+        qkv_scale[1], scales["talker.model.layers.0.self_attn.k_proj"][0]
+    )
+    assert torch.equal(
+        qkv_scale[2], scales["talker.model.layers.0.self_attn.v_proj"][0]
+    )
+    assert torch.equal(
+        gate_up_scale[0], scales["talker.model.layers.0.mlp.gate_proj"][0]
+    )
+    assert torch.equal(gate_up_scale[1], scales["talker.model.layers.0.mlp.up_proj"][0])
+
+
+def test_weight_only_stream_expands_everything_at_tensor_parallelism_above_one(
+    monkeypatch,
+):
+    from sglang_omni.models.qwen3_tts.e3m4_w8a16 import e3m4_weight_only_weights
+
+    patch_selection_surfaces(monkeypatch, tp_size=2)
+    talker = make_weight_only_talker()
+    stream = make_talker_weight_stream()
+
+    loaded = dict(e3m4_weight_only_weights(talker, iter(stream)))
+
+    assert all(tensor.dtype == torch.bfloat16 for tensor in loaded.values())
+    assert talker.model.layers[0].self_attn.qkv_proj.weight.dtype == torch.bfloat16
+
+
+def test_weight_only_stream_refuses_a_scale_that_does_not_tile(monkeypatch):
+    from sglang_omni.models.qwen3_tts.e3m4_w8a16 import e3m4_weight_only_weights
+
+    patch_selection_surfaces(monkeypatch)
+    talker = make_weight_only_talker()
+    stream = make_talker_weight_stream()
+    broken = [
+        (
+            name,
+            torch.zeros(2, 2) if name.endswith("q_proj.weight_scale_inv") else tensor,
+        )
+        for name, tensor in stream
+    ]
+
+    with pytest.raises(RuntimeError, match="does not tile"):
+        list(e3m4_weight_only_weights(talker, iter(broken)))
+
+
+def test_a_second_load_reuses_the_resident_codes(monkeypatch):
+    from sglang_omni.models.qwen3_tts.e3m4_w8a16 import (
+        E3M4_SCALE_ATTR,
+        E3M4W8A16LinearMethod,
+        e3m4_weight_only_weights,
+    )
+
+    patch_selection_surfaces(monkeypatch)
+    talker = make_weight_only_talker()
+
+    list(e3m4_weight_only_weights(talker, iter(make_talker_weight_stream())))
+    qkv = talker.model.layers[0].self_attn.qkv_proj
+    scale_identity = getattr(qkv, E3M4_SCALE_ATTR)
+    method = qkv.quant_method
+    list(e3m4_weight_only_weights(talker, iter(make_talker_weight_stream())))
+
+    assert isinstance(qkv.quant_method, E3M4W8A16LinearMethod)
+    assert qkv.quant_method is method
+    assert getattr(qkv, E3M4_SCALE_ATTR) is scale_identity
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_the_triton_dequant_expands_like_the_load_time_expansion():
+    from sglang_omni.kernels.e3m4_w8a16 import dequantize_e3m4_codes_inplace
+
+    codes, scales, expected = make_quantized_weight(256, 256, 128, seed=31)
+    actual = torch.empty((256, 256), dtype=torch.bfloat16, device="cuda")
+
+    dequantize_e3m4_codes_inplace(codes.cuda(), scales.cuda(), actual)
+
+    assert torch.equal(actual, expected.cuda())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_the_fused_gemv_matches_a_gemm_on_the_expanded_weight():
+    from sglang_omni.kernels.e3m4_w8a16 import fused_gemv, use_fused_gemv
+
+    codes, scales, expected = make_quantized_weight(256, 512, 128, seed=41)
+    if not use_fused_gemv(1, 256, 512):
+        pytest.skip("the fused GEMV does not cover this device")
+    expected = expected.cuda()
+    activations = torch.randn(512, dtype=torch.bfloat16, device="cuda")
+
+    actual = fused_gemv(activations, codes.cuda(), scales.cuda())
+
+    reference = torch.nn.functional.linear(activations.unsqueeze(0), expected)
+    relative_error = ((actual - reference.squeeze(0)).norm() / reference.norm()).item()
+    assert relative_error < 5e-3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("token_count", [1, 3])
+def test_weight_only_apply_matches_the_expanded_linear(token_count):
+    from sglang_omni.models.qwen3_tts.e3m4_w8a16 import (
+        E3M4_SCALE_ATTR,
+        E3M4W8A16LinearMethod,
+    )
+
+    codes, scales, expected = make_quantized_weight(256, 512, 128, seed=51)
+    linear = make_fake_linear(256, 512)
+    linear.weight.data = codes.cuda()
+    linear.register_buffer(E3M4_SCALE_ATTR, scales.cuda(), persistent=False)
+    method = E3M4W8A16LinearMethod(torch.bfloat16)
+    activations = torch.randn(token_count, 512, dtype=torch.bfloat16, device="cuda")
+    expected_output = torch.nn.functional.linear(activations, expected.cuda())
+
+    actual = method.apply(linear, activations)
+
+    assert actual.shape == expected_output.shape
+    if token_count == 1:
+        # The fused GEMV accumulates in fp32 and rounds once, so it differs
+        # from a cuBLAS GEMM on the same values by summation order only.
+        relative_error = (
+            (actual - expected_output).norm() / expected_output.norm()
+        ).item()
+        assert relative_error < 5e-3
+    else:
+        # Wider batches expand into the scratch, which is bit-identical to the
+        # load-time expansion, so the GEMM inputs match exactly.
+        assert torch.equal(actual, expected_output)

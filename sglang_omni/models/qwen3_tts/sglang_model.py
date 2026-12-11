@@ -37,6 +37,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_pin_memory_available
 from torch import nn
 
+from sglang_omni.kernels.e3m4_w8a16 import e3m4_w8a16_requested
 from sglang_omni.models.qwen3_omni.components.talker import (  # noqa: E501
     Qwen3OmniMoeTalkerDenseMLP,
     ResizeMLP,
@@ -53,6 +54,10 @@ from sglang_omni.models.qwen3_tts.cutedsl.runtime import (
     KV_HEADS,
     MAX_DECODE_ROWS,
     QTTS_BACKEND,
+)
+from sglang_omni.models.qwen3_tts.e3m4_w8a16 import (
+    STACKED_PARAMS,
+    e3m4_weight_only_weights,
 )
 from sglang_omni.models.qwen3_tts.predictor_kernels import (
     gather_codec_embedding_and_add,
@@ -2580,14 +2585,12 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, nn.Module):
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
         params_dict = self.cached_params_dict
-        stacked_params = [
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-        ]
-        for name, loaded_weight in self.e3m4_dequantized_weights(weights):
+        stacked_params = STACKED_PARAMS
+        if e3m4_w8a16_requested():
+            weight_stream = e3m4_weight_only_weights(self, weights)
+        else:
+            weight_stream = self.e3m4_dequantized_weights(weights)
+        for name, loaded_weight in weight_stream:
             if name.startswith("talker."):
                 target = name[len("talker.") :]
             elif name.startswith("speaker_encoder."):
@@ -2643,6 +2646,11 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, nn.Module):
         if QTTS_BACKEND == "cutedsl":
             if get_parallel().tp_size != 1:
                 logger.warning("CuTeDSL decode disabled for tensor parallelism")
+            elif e3m4_w8a16_requested():
+                logger.warning(
+                    "CuTeDSL decode disabled under e3m4 weight-only serving: it "
+                    "replaces the linear, so it would read code bytes as weights"
+                )
             elif (
                 get_exec().deterministic.enable_deterministic_inference
                 or is_batch_invariant_mode_enabled()

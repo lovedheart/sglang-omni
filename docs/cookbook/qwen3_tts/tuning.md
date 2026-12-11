@@ -201,3 +201,26 @@ With fused vocoder activation enabled, BF16 full/window decoding also uses causa
 The transformer blocks support BF16, TP1, 0.6B/1.7B Qwen3-TTS, decode batches of 1–32 on full SM90/SM100/SM103 GPUs with at least 96 SMs. Devices below this minimum, including H20, keep the default transformer blocks; eligible auxiliary and vocoder kernels can still use CuTeDSL. The predictor's two-token prefix also uses these blocks for batches up to 16, with causal attention. The post-attention kernels require a cooperative grid of 24 resident four-CTA clusters; MIG and SM-partitioned contexts are not supported. Talker prefill, larger batches, unsupported weight layouts and other GPU architectures keep the default transformer blocks. Deterministic and batch-invariant modes also keep the default transformer blocks. The custom kernels are imported only when this backend is selected.
 
 The predictor follows the default fused predictor's rounding, norm accumulation and split-K order, and reuses its attention kernel. The 0.6B talker preserves the FP32 residual sum through RMSNorm and stores a separate BF16 residual carry; the 1.7B talker retains BF16-rounded residuals. GEMM accumulation and convolution reduction can still differ, so generated tokens and waveforms need not match exactly. Validate speech quality for your workload before deployment.
+
+## Resident e3m4 weights (W8A16)
+
+Qwen3-TTS checkpoints that store block-FP8 `e3m4` LLM weights (for example `Qwen3-TTS-12Hz-0.6B-CustomVoice-FP8-E3M4-LLM`) are decoded at load time by default: each 8-bit code and its block scale become one weight in the parameter dtype, so the talker runs a BF16 GEMM and reserves 2 bytes per weight. Set `SGLANG_OMNI_TTS_E3M4_W8A16=1` to keep the codes on device and decode them inside the linear layer instead, at 1 byte per weight plus one FP32 scale per 128x128 block. Leave it unset for the load-time path.
+
+The switch needs an SM120 GPU and tensor parallelism 1, and it converts only the talker's transformer linears. The code predictor keeps BF16 weights because the fused predictor reads them directly, so selecting `SGLANG_OMNI_QTTS_BACKEND=cutedsl` together with this switch disables the fused decode and logs a warning.
+
+One-row decode uses a fused GEMV that reads the FP8 codes and the BF16 activation row and accumulates in FP32, which is faster than the BF16 GEMM on the expanded weight. Larger batches expand the codes into a scratch buffer and run the BF16 GEMM, which moves 5 bytes per weight instead of 2, so they are slower than the load-time path.
+
+Measured on one RTX 5060 Ti with the 0.6B checkpoint, `--mem-fraction-static 0.3`, `--tts_engine.engine.max_running_requests 4`, FP8-e4m3 KV cache, 16 SeedTTS English rows, voice Ryan, seed 1234, two fresh servers per arm, arms interleaved:
+
+| | load-time dequant | resident codes |
+|---|---|---|
+| KV pool at the same static fraction | 12810 tokens | 16749 tokens (+30.7%) |
+| RTF median, concurrency 1 | 0.1164 | 0.1056 (-9.3%) |
+| RTF median, concurrency 4 | 0.1332 | 0.1413 (+6.1%) |
+| Audio throughput, concurrency 4 (s/s) | 27.0 | 22.9 |
+| Weight load (s) | 11.2-12.7 | 2.6-5.4 |
+| WER (corpus, 16 rows, concurrency 4) | 3.24% | 3.24% |
+
+Use the switch when the KV pool or the memory budget is the constraint, or when single-stream latency matters. Leave it off when serving batches above one row.
+
+Because the fused GEMV sums in a different order than a BF16 GEMM (relative error about 2.4e-3 against the expanded weight), a fixed seed does not reproduce the load-time path's audio: the same prompt and seed rendered 3.76 s against 3.92 s with a 0.147 RMS difference in a direct comparison. Over 64 matched English rows at concurrency 4 the per-row audio length ratio has median 0.97 and mean 1.03, so no systematic slowdown of speech is visible, but the arms diverge row by row: RTF median 0.1348 against 0.1451, and rows longer than 12 s appear 1 time in 64 with load-time decoding and 2 times in 64 with resident codes. `enable_deterministic_inference` has not been exercised with this switch on.
